@@ -20,6 +20,53 @@ from app.modules.vocabulary.schemas import (
 
 logger = logging.getLogger(__name__)
 
+# Upper bound for the review interval; keeps `now + timedelta(...)` within datetime range.
+_MAX_INTERVAL_DAYS = 365
+
+# (level, file name, key holding the list of rows)
+_LEVEL_SOURCES = (
+    ("B2", "B2.json", "vocabulary"),
+    ("C1", "C1.json", "c1Vocabulary"),
+)
+
+
+def _empty_progress() -> dict[str, Any]:
+    return {"starred": [], "reviews": {}}
+
+
+def _parse_datetime(value: object) -> datetime | None:
+    """Parse an ISO timestamp; naive values are treated as UTC. Invalid input gives None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _build_item(row: dict[str, Any], item_id: int, level: str) -> dict[str, Any]:
+    synonyms = row.get("synonyms", [])
+    if not isinstance(synonyms, list):
+        synonyms = [str(synonyms)] if synonyms else []
+
+    try:
+        item_number = int(row.get("number", item_id))
+    except (TypeError, ValueError):
+        item_number = item_id
+
+    return {
+        "id": item_id,
+        "item_number": item_number,
+        "level": level,
+        "word": str(row.get("word", "")).strip(),
+        "part_of_speech": str(row.get("partOfSpeech", "")).strip(),
+        "ipa_uk": str(row.get("ipaUk", "")).strip(),
+        "synonyms": [str(s) for s in synonyms],
+        "vietnamese_meaning": str(row.get("vietnameseMeaning", "")).strip(),
+        "example": str(row.get("example", "")).strip(),
+    }
+
 
 class VocabularyJsonStore:
     _instance: "VocabularyJsonStore | None" = None
@@ -29,7 +76,7 @@ class VocabularyJsonStore:
         self.progress_file = self.data_dir / "user_progress.json"
         self._items: list[dict[str, Any]] = []
         self._items_by_id: dict[int, dict[str, Any]] = {}
-        self._progress: dict[str, Any] = {"starred": [], "reviews": {}}
+        self._progress: dict[str, Any] = _empty_progress()
         self.load_data()
 
     @classmethod
@@ -43,95 +90,68 @@ class VocabularyJsonStore:
         self._items.clear()
         self._items_by_id.clear()
 
-        b2_path = self.data_dir / "B2.json"
-        c1_path = self.data_dir / "C1.json"
-
-        current_id = 1
-
-        # Load B2
-        if b2_path.exists():
-            try:
-                with open(b2_path, encoding="utf-8") as f:
-                    b2_data = json.load(f)
-                    b2_vocab = b2_data.get("vocabulary", [])
-                    for row in b2_vocab:
-                        syns = row.get("synonyms", [])
-                        if not isinstance(syns, list):
-                            syns = [str(syns)] if syns else []
-                        item = {
-                            "id": current_id,
-                            "item_number": int(row.get("number", current_id)),
-                            "level": "B2",
-                            "word": str(row.get("word", "")).strip(),
-                            "part_of_speech": str(row.get("partOfSpeech", "")).strip(),
-                            "ipa_uk": str(row.get("ipaUk", "")).strip(),
-                            "synonyms": syns,
-                            "vietnamese_meaning": str(row.get("vietnameseMeaning", "")).strip(),
-                            "example": str(row.get("example", "")).strip(),
-                        }
-                        self._items.append(item)
-                        self._items_by_id[current_id] = item
-                        current_id += 1
-            except Exception as e:
-                logger.error("Failed to read B2.json: %s", e)
-
-        # Load C1
-        if c1_path.exists():
-            try:
-                with open(c1_path, encoding="utf-8") as f:
-                    c1_data = json.load(f)
-                    c1_vocab = c1_data.get("c1Vocabulary", [])
-                    for row in c1_vocab:
-                        syns = row.get("synonyms", [])
-                        if not isinstance(syns, list):
-                            syns = [str(syns)] if syns else []
-                        item = {
-                            "id": current_id,
-                            "item_number": int(row.get("number", current_id)),
-                            "level": "C1",
-                            "word": str(row.get("word", "")).strip(),
-                            "part_of_speech": str(row.get("partOfSpeech", "")).strip(),
-                            "ipa_uk": str(row.get("ipaUk", "")).strip(),
-                            "synonyms": syns,
-                            "vietnamese_meaning": str(row.get("vietnameseMeaning", "")).strip(),
-                            "example": str(row.get("example", "")).strip(),
-                        }
-                        self._items.append(item)
-                        self._items_by_id[current_id] = item
-                        current_id += 1
-            except Exception as e:
-                logger.error("Failed to read C1.json: %s", e)
+        for level, filename, root_key in _LEVEL_SOURCES:
+            self._load_level_file(level, self.data_dir / filename, root_key)
 
         logger.info("Loaded %d total vocabulary items directly from JSON", len(self._items))
         self._load_progress()
 
+    def _load_level_file(self, level: str, path: Path, root_key: str) -> None:
+        """Append all valid rows of one level file; a bad row is skipped, not fatal."""
+        if not path.exists():
+            return
+
+        try:
+            with open(path, encoding="utf-8") as f:
+                rows = json.load(f).get(root_key, [])
+        except (OSError, ValueError, AttributeError) as e:
+            logger.error("Failed to read %s: %s", path.name, e)
+            return
+
+        if not isinstance(rows, list):
+            logger.error("Unexpected format in %s: '%s' is not a list", path.name, root_key)
+            return
+
+        for row in rows:
+            if not isinstance(row, dict):
+                logger.warning("Skipping non-object row in %s", path.name)
+                continue
+            item_id = len(self._items) + 1
+            item = _build_item(row, item_id, level)
+            self._items.append(item)
+            self._items_by_id[item_id] = item
+
     def _load_progress(self) -> None:
         """Load user learning progress from user_progress.json."""
-        if self.progress_file.exists():
-            try:
-                with open(self.progress_file, encoding="utf-8") as f:
-                    self._progress = json.load(f)
-            except Exception:
-                self._progress = {"starred": [], "reviews": {}}
+        self._progress = _empty_progress()
+        if not self.progress_file.exists():
+            return
+
+        try:
+            with open(self.progress_file, encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError) as e:
+            logger.error("Failed to read %s, starting with empty progress: %s", self.progress_file.name, e)
+            return
+
+        if isinstance(loaded, dict):
+            self._progress.update(loaded)
         else:
-            self._progress = {"starred": [], "reviews": {}}
+            logger.error("Unexpected format in %s, starting with empty progress", self.progress_file.name)
 
     def _save_progress(self) -> None:
-        """Save user learning progress to user_progress.json."""
+        """Save user learning progress atomically so a crash cannot corrupt the file."""
+        tmp_file = self.progress_file.with_suffix(".json.tmp")
         try:
-            with open(self.progress_file, "w", encoding="utf-8") as f:
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(self._progress, f, ensure_ascii=False, indent=2)
-        except Exception as e:
+            tmp_file.replace(self.progress_file)
+        except OSError as e:
             logger.error("Failed to save progress to JSON: %s", e)
 
-    def get_progress_data(self, vocab_id: int) -> ProgressRead | None:
-        revs = self._progress.get("reviews", {})
-        data = revs.get(str(vocab_id))
-        if not data:
-            return None
-        last_dt = datetime.fromisoformat(data["last_reviewed_at"]) if data.get("last_reviewed_at") else None
-        next_dt = datetime.fromisoformat(data["next_review_at"]) if data.get("next_review_at") else datetime.now(UTC)
-        is_starred = vocab_id in self._progress.get("starred", [])
+    def _build_progress(self, vocab_id: int, data: dict[str, Any]) -> ProgressRead:
+        last_dt = _parse_datetime(data.get("last_reviewed_at"))
+        next_dt = _parse_datetime(data.get("next_review_at")) or datetime.now(UTC)
         return ProgressRead(
             id=vocab_id,
             vocabulary_id=vocab_id,
@@ -142,8 +162,24 @@ class VocabularyJsonStore:
             last_reviewed_at=last_dt,
             next_review_at=next_dt,
             status=data.get("status", "new"),
-            is_starred=is_starred,
+            is_starred=vocab_id in self._progress.get("starred", []),
         )
+
+    def get_progress_data(self, vocab_id: int) -> ProgressRead | None:
+        data = self._progress.get("reviews", {}).get(str(vocab_id))
+        if not data:
+            return None
+        return self._build_progress(vocab_id, data)
+
+    def _due_ids(self) -> list[int]:
+        """Return ids of reviewed items whose next review time has passed."""
+        now = datetime.now(UTC)
+        due_ids: list[int] = []
+        for vid_str, rdata in self._progress.get("reviews", {}).items():
+            next_dt = _parse_datetime(rdata.get("next_review_at"))
+            if next_dt is not None and next_dt <= now:
+                due_ids.append(int(vid_str))
+        return due_ids
 
     def _to_read_schema(self, item: dict[str, Any]) -> VocabularyRead:
         vocab_id = item["id"]
@@ -242,18 +278,18 @@ class VocabularyJsonStore:
             repetition_count = 0
         elif rating == 2:
             box_level = min(5, box_level + 1)
-            interval_days = max(2, int(interval_days * 1.6))
+            interval_days = min(_MAX_INTERVAL_DAYS, max(2, int(interval_days * 1.6)))
             status = "learning" if box_level < 4 else "mastered"
             repetition_count += 1
         else:
             box_level = min(5, box_level + 1)
-            interval_days = max(4, int(interval_days * 2.4))
+            interval_days = min(_MAX_INTERVAL_DAYS, max(4, int(interval_days * 2.4)))
             status = "mastered" if box_level >= 3 else "learning"
             repetition_count += 1
 
         next_dt = now + timedelta(days=interval_days)
 
-        revs[str(vocab_id)] = {
+        new_entry = {
             "box_level": box_level,
             "interval_days": interval_days,
             "ease_factor": 2.5,
@@ -262,9 +298,10 @@ class VocabularyJsonStore:
             "next_review_at": next_dt.isoformat(),
             "status": status,
         }
+        revs[str(vocab_id)] = new_entry
 
         self._save_progress()
-        return self.get_progress_data(vocab_id)  # type: ignore
+        return self._build_progress(vocab_id, new_entry)
 
     def toggle_star(self, vocab_id: int) -> bool:
         if vocab_id not in self._items_by_id:
@@ -282,20 +319,9 @@ class VocabularyJsonStore:
         return is_starred
 
     def get_due_srs_queue(self, limit: int = 20, level: str | None = None) -> list[VocabularyRead]:
-        now = datetime.now(UTC)
         revs = self._progress.get("reviews", {})
 
-        due_ids: list[int] = []
-        for vid_str, rdata in revs.items():
-            next_str = rdata.get("next_review_at")
-            if next_str:
-                try:
-                    if datetime.fromisoformat(next_str) <= now:
-                        due_ids.append(int(vid_str))
-                except Exception:
-                    pass
-
-        due_items = [self._items_by_id[vid] for vid in due_ids if vid in self._items_by_id]
+        due_items = [self._items_by_id[vid] for vid in self._due_ids() if vid in self._items_by_id]
         if level:
             lvl = level.strip().upper()
             due_items = [x for x in due_items if x["level"] == lvl]
@@ -325,11 +351,9 @@ class VocabularyJsonStore:
         )
 
     def get_srs_stats(self) -> SRSQueueStats:
-        now = datetime.now(UTC)
         revs = self._progress.get("reviews", {})
         starred = self._progress.get("starred", [])
 
-        due_count = 0
         learning_count = 0
         mastered_count = 0
 
@@ -340,18 +364,10 @@ class VocabularyJsonStore:
             else:
                 learning_count += 1
 
-            next_str = rdata.get("next_review_at")
-            if next_str:
-                try:
-                    if datetime.fromisoformat(next_str) <= now:
-                        due_count += 1
-                except Exception:
-                    pass
-
         new_count = max(0, len(self._items) - len(revs))
 
         return SRSQueueStats(
-            due_count=due_count,
+            due_count=len(self._due_ids()),
             learning_count=learning_count,
             mastered_count=mastered_count,
             new_count=new_count,
